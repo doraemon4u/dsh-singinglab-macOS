@@ -1,6 +1,6 @@
 {
   "name": "dsh-singinglab",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "description": "A music player for DeepSeek Harness where 大肥鱼 sings: tell her a song, she learns it on your machine and plays it.",
   "type": "module",
   "license": "MIT",

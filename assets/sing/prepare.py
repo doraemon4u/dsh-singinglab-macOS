@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""把一首歌做成歌曲包：分离、拆主唱、去混响、修音高、定调、RVC、节拍分析、混音。
+"""把一首歌做成歌曲包：分离、拆主唱（被拆进和声的主唱用整条人声补回）、去混响、修音高、定调、RVC、节拍分析、混音。
 
 一次处理一首，每步做完写一行 JSON 到 stdout，身体或人都能看进度：
     {"step": "separate", "state": "done", "sec": 22.1}
@@ -132,6 +132,40 @@ def rvc(cfg: dict, source: Path, out: Path, key: int, plan: Path | None) -> None
          *(["--f0-npy", str(plan)] if plan else [])])
 
 
+def rescue_lead(vocals: Path, lead: Path, back: Path) -> dict:
+    """拆主唱把主唱拆进了和声（对唱的另一个人、被当成和声的独唱）：那几段改用整条人声当主唱，和声轨那几段静音（那里装的就是原唱）。
+    丢 = 在唱、主唱比整条人声低 10 dB 以上（和 quality.py 一样，100 ms 一帧）；空不到 0.5 秒的连起来，短于 1 秒的不管；边上 50 ms 淡入淡出。
+    例：化身孤岛的鲸（张靓颖/赵磊对唱现场版）前半首整段被拆进和声，补回 106 秒。"""
+    voc, sr = sf.read(vocals, dtype="float32"); ld, _ = sf.read(lead, dtype="float32"); bk, _ = sf.read(back, dtype="float32")
+    n = min(len(voc), len(ld), len(bk)); voc, ld, bk = voc[:n], ld[:n], bk[:n]
+    hop = sr // 10
+    level = lambda x: 20 * np.log10(np.sqrt(np.mean(np.square(x[:n // hop * hop]).reshape(n // hop, -1), axis=1)) + 1e-9)
+    v, l = level(voc), level(ld)
+    lost = (v > np.percentile(v, 95) - 30) & (l - v < -10)
+    spans, i = [], 0
+    while i < len(lost):
+        if not lost[i]:
+            i += 1; continue
+        j = i
+        while j + 1 < len(lost) and lost[j + 1: j + 6].any():
+            j += 1
+        if j + 1 - i >= 10:
+            spans.append((i, j + 1))
+        i = j + 1
+    if not spans:
+        return {"rescuedSec": 0.0}
+    g = np.zeros(n, dtype=np.float32); ramp = int(sr * .05)
+    for a, b in spans:
+        s, e = a * hop, min(b * hop, n)
+        g[s:e] = 1
+        g[max(s - ramp, 0):s] = np.linspace(0, 1, s - max(s - ramp, 0), dtype=np.float32)
+        g[e:min(e + ramp, n)] = np.linspace(1, 0, min(e + ramp, n) - e, dtype=np.float32)
+    G = g[:, None] if voc.ndim == 2 else g
+    sf.write(lead, ld * (1 - G) + voc * G, sr, subtype="PCM_16")
+    sf.write(back, bk * (1 - G), sr, subtype="PCM_16")
+    return {"rescuedSec": round(float(g.sum()) / sr, 1), "spans": [[round(a / 10, 1), round(b / 10, 1)] for a, b in spans]}
+
+
 def pitch_fix(cfg: dict, dry: Path, vocals: Path, back: Path, out: Path) -> dict:
     """干声音高里被和声拉低一个八度的地方升回去（pitch_fix.py），返回每一层改了多少。原始测量存在 out 旁边的 raw.npy"""
     text = run([cfg["rvcPython"], str(Path(__file__).with_name("pitch_fix.py")), "--applio", cfg["applioDir"],
@@ -245,7 +279,13 @@ def main() -> None:
             shutil.copy(pick(done, "instrumental", "other"), back_path)
             shutil.copy(pick(done, "vocals"), lead_path)
         step("karaoke", lead_path, karaoke)
+        rescued_path = work / "rescue.json"
+        if not rescued_path.exists():
+            rescued_path.write_text(json.dumps(rescue_lead(voc_path, lead_path, back_path)))
+        rescued = json.loads(rescued_path.read_text())
+        emit(step="rescue", state="done", sec=rescued["rescuedSec"])
     else:
+        rescued = {}
         shutil.copy(voc_path, lead_path)
 
     dry_path = work / "dry.wav"
@@ -328,7 +368,7 @@ def main() -> None:
     mix_song(cv_path, inst_path, back_path, out / "mix.mp3")
     times["mix"] = round(time.time() - t, 1); emit(step="mix", state="done", sec=times["mix"])
 
-    song = {"format": 1, "title": a.title, "artist": a.artist, "source": a.source, "who": a.who, "durationSec": round(n / SR, 2), "keyShift": key, "keyScores": scores, "quality": checked, "pitchFix": fixed, "model": Path(cfg["rvcModel"]).stem,
+    song = {"format": 1, "title": a.title, "artist": a.artist, "source": a.source, "who": a.who, "durationSec": round(n / SR, 2), "keyShift": key, "keyScores": scores, "quality": checked, "leadRescue": rescued, "pitchFix": fixed, "model": Path(cfg["rvcModel"]).stem,
             **rhythm, "sections": sections, "lyrics": lines, "lyricsFrom": found, "mouthHz": MOUTH_HZ, "mouth": mouth, "singingScore": gate["score"], "timings": times}
     (out / "song.json").write_text(json.dumps(song, ensure_ascii=False), encoding="utf-8")
     if not cfg.get("keepWork"):

@@ -46,6 +46,7 @@ def measure(work: Path, f0: np.ndarray | None) -> dict:
 #   манго нектар 学崩：人声只占整首 21%（其余正常的歌 ≥ 56%），voiceDb -15、leadLost 0.54
 #   红军最强大（整条合唱）拆主唱：leadLost 1.00、pitchCover 0.08；正常的歌 leadLost ≤ 0.29（换模型拆过的有 0.54）、pitchCover ≥ 0.65
 #   voiceDb 不用：安眠药人声轻，-12.1 dB 也是好好的
+# prepare 先补主唱（rescue_lead）再量，leadLost 量的是补完还丢的；整首合唱补回来也测不出音高，靠 pitchCover 挡
 MIN_SING_SHARE = 0.35
 MAX_LEAD_LOST = 0.6
 MIN_PITCH_COVER = 0.3
