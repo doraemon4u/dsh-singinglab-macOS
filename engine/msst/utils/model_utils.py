@@ -69,25 +69,37 @@ def bigshifts_wrapper(
     return np.mean(results, axis=0)
 
 
-def _mps_chunk_cap() -> int:
-    """Cap MSST inference chunk_size on Apple Silicon to stay inside unified RAM.
+def _mps_memory_gb() -> float:
+    if sys.platform != "darwin":
+        return 0.0
+    for sc in ("/usr/sbin/sysctl", "sysctl"):
+        try:
+            raw = subprocess.check_output([sc, "-n", "hw.memsize"], text=True, timeout=2).strip()
+            return int(raw) / (1024 ** 3)
+        except Exception:
+            pass
+    return 0.0
 
-    On 8 GB Macs, 20s windows (882000 samples) push PolarFormer activations past
-    8 GB and trigger severe SSD swap thrashing (>80s/chunk). Capping at 8s
-    (352800 samples) keeps steady driver memory ~1.5 GB (~6.3s/chunk, corr >0.9999).
+
+def _mps_inference_limits(mem_gb: Optional[float] = None) -> Tuple[Optional[int], Optional[int]]:
+    """Return (chunk_size_cap, num_overlap_cap) tuned for Apple Silicon unified RAM.
+
+    - <= 12 GB Macs (e.g. 8 GB M1/M2): cap chunk_size at 8s (352800) and
+      num_overlap at 2 so 5-min songs stay swap-free and karaoke models
+      (default overlap=4) finish in ~half the time without audible loss.
+    - 12..32 GB Macs (16/24 GB): cap chunk_size at ~13.3s (588800), preserve
+      the model's original num_overlap.
+    - >= 32 GB Macs (Pro/Max/Ultra): leave both chunk_size and num_overlap uncapped.
     """
-    mem_gb = 0.0
-    if sys.platform == "darwin":
-        for sc in ("/usr/sbin/sysctl", "sysctl"):
-            try:
-                raw = subprocess.check_output([sc, "-n", "hw.memsize"], text=True, timeout=2).strip()
-                mem_gb = int(raw) / (1024 ** 3)
-                break
-            except Exception:
-                pass
+    if mem_gb is None:
+        mem_gb = _mps_memory_gb()
     if 0 < mem_gb <= 12:
-        return 352800
-    return 588800
+        return 352800, 2
+    if 12 < mem_gb < 32:
+        return 588800, None
+    if mem_gb >= 32:
+        return None, None
+    return 588800, None
 
 
 def demix(
@@ -144,10 +156,14 @@ def demix(
             chunk_size = config.inference.chunk_size
         else:
             chunk_size = config.audio.chunk_size
-        if device_type == "mps":
-            chunk_size = min(chunk_size, _mps_chunk_cap())
         num_instruments = len(prefer_target_instrument(config))
         num_overlap = config.inference.num_overlap
+        if device_type == "mps":
+            chunk_cap, overlap_cap = _mps_inference_limits()
+            if chunk_cap is not None:
+                chunk_size = min(chunk_size, chunk_cap)
+            if overlap_cap is not None:
+                num_overlap = max(1, min(num_overlap, overlap_cap))
 
         fade_size = chunk_size // 10
         step = chunk_size // num_overlap

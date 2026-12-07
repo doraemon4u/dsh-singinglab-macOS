@@ -95,8 +95,24 @@ const STEPS: Array<{ step: string; label: string; weight: number }> = [
   { step: 'mix', label: '混音', weight: 4 },
 ];
 const TOTAL = STEPS.reduce((s, x) => s + x.weight, 0);
-const LEARN_TIMEOUT_MS = 25 * 60_000;
+/** 8 GB Apple Silicon / 纯 CPU 跑长歌完整配方可能需要 30-45 分钟，给足余量同时防止死循环 */
+const LEARN_TIMEOUT_MS = 60 * 60_000;
 const KEEP_FINISHED = 30;
+
+/** 把 prepare.py 退出状态转成可读原因：超时触发的 SIGTERM(143) 明确报超时而非神秘 143 */
+export function formatPrepareExitError(opts: {
+  code: number | null;
+  signal?: NodeJS.Signals | null;
+  timedOut: boolean;
+  reason: string;
+  tail: string;
+}): string {
+  if (opts.reason) return opts.reason;
+  if (opts.timedOut) return '学得太久，停了';
+  if (opts.code === null) return opts.signal ? `学歌程序被中断（${opts.signal}）` : '学得太久，停了';
+  const detail = opts.tail.trim().slice(-200);
+  return detail ? `学歌程序出错（${opts.code}）：${detail}` : `学歌程序出错（${opts.code}）`;
+}
 
 /** prepare.py 的一行 → 总进度和下一步的名字；不认识的行返回 null */
 export function stepProgress(line: { step?: string; state?: string; ratio?: number }): { progress: number; label: string } | null {
@@ -305,7 +321,11 @@ export class Learner {
           child.kill();
         }
       };
-      const timer = setTimeout(killTree, LEARN_TIMEOUT_MS);
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        killTree();
+      }, LEARN_TIMEOUT_MS);
       this.stopRunning = killTree;
       let reason = '', tail = '', buffer = '';
       child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
@@ -323,10 +343,10 @@ export class Learner {
       });
       child.stderr.setEncoding('utf8').on('data', (c: string) => { tail = (tail + c).slice(-500); });
       child.on('error', (err) => { clearTimeout(timer); reject(err); });
-      child.on('close', (code) => {
+      child.on('close', (code, signal) => {
         clearTimeout(timer);
         if (code === 0) return resolve();
-        reject(new Error(reason || (code === null ? '学得太久，停了' : `学歌程序出错（${code}）：${tail.trim().slice(-200)}`)));
+        reject(new Error(formatPrepareExitError({ code, signal, timedOut, reason, tail })));
       });
     });
   }

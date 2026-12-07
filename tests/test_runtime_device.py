@@ -266,8 +266,22 @@ def test_pedalboard_and_ffmpeg() -> None:
     print(f"[check] Pedalboard + ffmpeg: OK ({ver})")
 
 
+def test_mps_inference_limits() -> None:
+    from utils.model_utils import _mps_inference_limits
+
+    assert _mps_inference_limits(8.0) == (352800, 2)
+    assert _mps_inference_limits(12.0) == (352800, 2)
+    assert _mps_inference_limits(16.0) == (588800, None)
+    assert _mps_inference_limits(24.0) == (588800, None)
+    assert _mps_inference_limits(32.0) == (None, None)
+    assert _mps_inference_limits(128.0) == (None, None)
+    assert _mps_inference_limits(0.0) == (588800, None)
+    print("[check] _mps_inference_limits tiers: OK")
+
+
 def main() -> None:
     test_runtime_device_contract()
+    test_mps_inference_limits()
     test_cpu_spectral_transform_on_mps()
     test_bs_roformer_with_pope_on_mps()
     test_mps_safe_sdpa_chunking_exactness()

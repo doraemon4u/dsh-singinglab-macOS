@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { resolveHostPlatform, TORCH_VERSION, TSINGHUA_PYPI, type CommandRunner } from './platform';
-import { stepProgress } from './learner';
+import { formatPrepareExitError, stepProgress } from './learner';
 import { Setup } from './setup';
 import { expandSources } from './shelf';
 
@@ -135,5 +135,12 @@ describe('HostPlatform (Intel Mac & Win/Linux regression)', () => {
     expect(mid.progress).toBeGreaterThan(start.progress);
     expect(mid.progress).toBeLessThan(done.progress);
     expect(mid.label).toBe('把人声和伴奏分开（50%）');
+  });
+
+  it('reports timeout clearly even when prepare.py exits 143 on SIGTERM', () => {
+    expect(formatPrepareExitError({ code: 143, timedOut: true, reason: '', tail: '' })).toBe('学得太久，停了');
+    expect(formatPrepareExitError({ code: 1, timedOut: false, reason: '不是唱歌', tail: 'ignored' })).toBe('不是唱歌');
+    expect(formatPrepareExitError({ code: 1, timedOut: false, reason: '', tail: 'Traceback...' })).toBe('学歌程序出错（1）：Traceback...');
+    expect(formatPrepareExitError({ code: 143, timedOut: false, reason: '', tail: '' })).toBe('学歌程序出错（143）');
   });
 });
