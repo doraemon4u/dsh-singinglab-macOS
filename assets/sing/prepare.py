@@ -15,7 +15,9 @@ import argparse
 import json
 import math
 import os
+import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -44,30 +46,90 @@ def emit(**event) -> None:
     print(json.dumps(event, ensure_ascii=False), flush=True)
 
 
-def run(cmd: list, cwd: str | None = None, env: dict | None = None) -> str:
-    done = subprocess.run(cmd, cwd=cwd, env={**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8", "KMP_DUPLICATE_LIB_OK": "TRUE", **(env or {})},
-                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
-    if done.returncode != 0:
-        raise RuntimeError(done.stdout[-800:])
-    return done.stdout
+_active_child: subprocess.Popen | None = None
 
 
-def msst(cfg: dict, model: dict, source: Path, out: Path) -> Path:
-    """跑一个 MSST 分离模型：入目录只放 source，返回出目录。"""
+def _on_terminate(signum, _frame) -> None:
+    if _active_child is not None and _active_child.poll() is None:
+        try:
+            _active_child.terminate()
+            _active_child.wait(timeout=3)
+        except Exception:
+            try:
+                _active_child.kill()
+            except Exception:
+                pass
+    sys.exit(128 + signum)
+
+
+signal.signal(signal.SIGTERM, _on_terminate)
+signal.signal(signal.SIGINT, _on_terminate)
+
+
+def run(cmd: list, cwd: str | None = None, env: dict | None = None, on_line=None) -> str:
+    global _active_child
+    darwin_env = {"PYTORCH_ENABLE_MPS_FALLBACK": "1"} if sys.platform == "darwin" else {}
+    full_env = {**os.environ, **darwin_env, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8", "KMP_DUPLICATE_LIB_OK": "TRUE", "PYTHONUNBUFFERED": "1", **(env or {})}
+    proc = subprocess.Popen(cmd, cwd=cwd, env=full_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
+    _active_child = proc
+    buf = ""
+    try:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            buf = (buf + line)[-16000:]
+            if on_line:
+                on_line(line)
+        code = proc.wait()
+    finally:
+        if _active_child is proc:
+            _active_child = None
+    if code != 0:
+        raise RuntimeError(buf[-800:])
+    return buf
+
+
+_MSST_PROG = re.compile(r"MSST_PROGRESS\s+(\d+)/(\d+)")
+
+
+def msst(cfg: dict, model: dict, source: Path, out: Path, step_name: str | None = None) -> Path:
+    """跑一个 MSST 分离模型：入目录只放 source，返回出目录。支持逐块吐出进度。"""
     inbox = out.with_name(out.name + "_in")
     shutil.rmtree(inbox, ignore_errors=True); shutil.rmtree(out, ignore_errors=True)
     inbox.mkdir(parents=True); out.mkdir(parents=True)
     shutil.copy(source, inbox / "a.wav")
+    last_pct = -1
+
+    def on_line(line: str) -> None:
+        nonlocal last_pct
+        if not step_name:
+            return
+        m = _MSST_PROG.search(line)
+        if not m:
+            return
+        done_n, total_n = int(m.group(1)), max(1, int(m.group(2)))
+        ratio = min(0.99, done_n / total_n)
+        pct = int(ratio * 100)
+        if pct > last_pct:
+            last_pct = pct
+            emit(step=step_name, state="progress", ratio=round(ratio, 3))
+
     run([cfg["msstPython"], "inference.py", "--model_type", model["type"], "--config_path", model["config"], "--start_check_point", model["checkpoint"],
-         "--input_folder", str(inbox), "--store_dir", str(out)], cwd=cfg["msstDir"])
+         "--input_folder", str(inbox), "--store_dir", str(out), "--disable_detailed_pbar"], cwd=cfg["msstDir"], on_line=on_line)
     return out
 
 
 def pick(folder: Path, *names: str) -> Path:
+    found = pick_optional(folder, *names)
+    if found is not None:
+        return found
+    raise RuntimeError(f"{folder} 里没有 {names}: {[p.name for p in folder.rglob('*.wav')]}")
+
+
+def pick_optional(folder: Path, *names: str) -> Path | None:
     for path in folder.rglob("*.wav"):
         if path.stem.lower() in names:
             return path
-    raise RuntimeError(f"{folder} 里没有 {names}: {[p.name for p in folder.rglob('*.wav')]}")
+    return None
 
 
 def analyze_singing(vocal: np.ndarray) -> dict:
@@ -267,7 +329,7 @@ def main() -> None:
     step("load", mix_path, lambda: run(["ffmpeg", "-v", "error", "-y", "-i", a.audio, "-t", str(a.max_sec), "-ac", "2", "-ar", str(SR), str(mix_path)]))
 
     voc_path = work / "vocals.wav"
-    step("separate", voc_path, lambda: shutil.copy(pick(msst(cfg, cfg["separator"], mix_path, work / "sep"), "vocals"), voc_path))
+    step("separate", voc_path, lambda: shutil.copy(pick(msst(cfg, cfg["separator"], mix_path, work / "sep", "separate"), "vocals"), voc_path))
     vocal = librosa.load(voc_path, sr=SR, mono=True)[0]
     gate = analyze_singing(vocal)
     emit(step="gate", state="done", **gate)
@@ -275,9 +337,21 @@ def main() -> None:
     lead_path, back_path = work / "lead.wav", work / "back.wav"
     if cfg.get("karaoke"):
         def karaoke() -> None:
-            done = msst(cfg, cfg["karaoke"], voc_path, work / "kar")
-            shutil.copy(pick(done, "instrumental", "other"), back_path)
-            shutil.copy(pick(done, "vocals"), lead_path)
+            done = msst(cfg, cfg["karaoke"], voc_path, work / "kar", "karaoke")
+            lead_out = pick(done, "vocals")
+            back_out = pick_optional(done, "instrumental", "other")
+            if back_out is not None:
+                shutil.copy(back_out, back_path)
+            else:
+                # 单轨拆主唱模型（如 kara-anvuew，target_instrument: Vocals）只输出主唱轨：
+                # 用整条人声减去主唱反推出和声轨（与下面算伴奏 inst.wav 一致）
+                voc_arr, sr_v = sf.read(voc_path, dtype="float32", always_2d=True)
+                ld_arr, _ = sf.read(lead_out, dtype="float32", always_2d=True)
+                n_ = min(len(voc_arr), len(ld_arr))
+                ch = min(voc_arr.shape[1], ld_arr.shape[1])
+                sf.write(back_path, voc_arr[:n_, :ch] - ld_arr[:n_, :ch], sr_v, subtype="PCM_16")
+            # lead_path 作为 step 缓存完成标记，最后写入
+            shutil.copy(lead_out, lead_path)
         step("karaoke", lead_path, karaoke)
         rescued_path = work / "rescue.json"
         if not rescued_path.exists():
@@ -290,7 +364,7 @@ def main() -> None:
 
     dry_path = work / "dry.wav"
     if cfg.get("dereverb"):
-        step("dereverb", dry_path, lambda: shutil.copy(pick(msst(cfg, cfg["dereverb"], lead_path, work / "drv"), "noreverb"), dry_path))
+        step("dereverb", dry_path, lambda: shutil.copy(pick(msst(cfg, cfg["dereverb"], lead_path, work / "drv", "dereverb"), "noreverb"), dry_path))
     else:
         shutil.copy(lead_path, dry_path)
 

@@ -10,13 +10,21 @@
 出任何错都返回空，学歌照常完成。
 """
 
+import gc
 import json
 import re
+import sys
 import urllib.parse
 import urllib.request
+from pathlib import Path
 
 import librosa
 import numpy as np
+
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+import runtime_device as RD  # noqa: E402
 
 API = "https://music.163.com/api"
 SR = 16000
@@ -133,9 +141,13 @@ def text_score(heard: str, lyric: str) -> tuple[float, str]:
 def transcribe(y16k: np.ndarray, model_path: str, seconds: float = 150) -> str:
     """听前两分半唱了什么（只用来核对是不是这首歌，不用它的时间）"""
     from faster_whisper import WhisperModel
-    model = WhisperModel(model_path, device="cuda", compute_type="float16")
-    segs, _ = model.transcribe(y16k[:int(seconds * SR)].astype(np.float32), vad_filter=True, beam_size=1)
-    return " ".join(s.text for s in segs)
+    model = WhisperModel(model_path, **RD.whisper_options())
+    try:
+        segs, _ = model.transcribe(y16k[:int(seconds * SR)].astype(np.float32), vad_filter=True, beam_size=1)
+        return " ".join(s.text for s in segs)
+    finally:
+        del model
+        gc.collect()
 
 
 def pick(title: str, f: dict, heard: str, search=None, lyric=None) -> tuple[list[dict], dict]:
@@ -189,17 +201,21 @@ def _units(text: str) -> list[str]:
 def heard_units(y16k: np.ndarray, model_path: str, language: str | None = None) -> list[tuple[str, float, float]]:
     """整首听一遍，带每个词的时间；一个词里的字平均分它的时间"""
     from faster_whisper import WhisperModel
-    model = WhisperModel(model_path, device="cuda", compute_type="float16")
-    # 不开 VAD：它把唱歌当成不是在说话，会切掉一大半
-    segs, _ = model.transcribe(y16k.astype(np.float32), vad_filter=False, beam_size=5, word_timestamps=True,
-                               language=language, condition_on_previous_text=False, no_speech_threshold=0.9)
-    out = []
-    for s in segs:
-        for w in s.words or []:
-            us = _units(w.word)
-            d = (w.end - w.start) / max(1, len(us))
-            out += [(u, w.start + k * d, w.start + (k + 1) * d) for k, u in enumerate(us)]
-    return out
+    model = WhisperModel(model_path, **RD.whisper_options())
+    try:
+        # 不开 VAD：它把唱歌当成不是在说话，会切掉一大半
+        segs, _ = model.transcribe(y16k.astype(np.float32), vad_filter=False, beam_size=5, word_timestamps=True,
+                                   language=language, condition_on_previous_text=False, no_speech_threshold=0.9)
+        out = []
+        for s in segs:
+            for w in s.words or []:
+                us = _units(w.word)
+                d = (w.end - w.start) / max(1, len(us))
+                out += [(u, w.start + k * d, w.start + (k + 1) * d) for k, u in enumerate(us)]
+        return out
+    finally:
+        del model
+        gc.collect()
 
 
 def guess_language(texts: list[str]) -> str | None:

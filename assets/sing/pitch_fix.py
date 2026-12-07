@@ -23,10 +23,16 @@ import argparse
 import json
 import os
 import sys
+from pathlib import Path
 
-import librosa
-import numpy as np
-from scipy.ndimage import minimum_filter1d
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import runtime_device as RD  # noqa: E402
+
+RD.enable_mps_fallback()
+
+import librosa  # noqa: E402
+import numpy as np  # noqa: E402
+from scipy.ndimage import minimum_filter1d  # noqa: E402
 
 BACK_DB = 45.0
 ODD_DB = 0.0  # 奇/偶谐波 ≥ 0 dB = 低八度的人就是主唱。蜂与你修对的片 -29…-1 dB；我想要占据你、Don't Cry 跟着上方和声升错的片 +2…+16
@@ -37,7 +43,14 @@ def rmvpe_f0(applio: str, x: np.ndarray) -> np.ndarray:
     os.chdir(applio); sys.path.insert(0, applio)
     from rvc.lib.predictors.f0 import RMVPE  # noqa: E402
     s = np.quantile(np.abs(x), 0.999)
-    return RMVPE(device="cuda", sample_rate=16000, hop_size=160).get_f0(x / s if s > 0 else x, filter_radius=0.03)
+    normed = x / s if s > 0 else x
+    device = RD.torch_device()
+    try:
+        return RMVPE(device=device, sample_rate=16000, hop_size=160).get_f0(normed, filter_radius=0.03)
+    except (RuntimeError, NotImplementedError, TypeError) as err:
+        if device == "mps" and RD.is_mps_error(err):
+            return RMVPE(device="cpu", sample_rate=16000, hop_size=160).get_f0(normed, filter_radius=0.03)
+        raise
 
 
 def back_level(vocals: np.ndarray, back: np.ndarray, n: int) -> np.ndarray:

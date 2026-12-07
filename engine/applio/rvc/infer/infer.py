@@ -375,6 +375,8 @@ class VoiceConverter:
             self.cleanup_model()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
+            elif hasattr(torch, "mps") and torch.backends.mps.is_available():
+                torch.mps.empty_cache()
             if not weight_root:
                 return
 
@@ -448,6 +450,8 @@ class VoiceConverter:
         self._onnx_request = self._onnx_precision = None
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
+        elif hasattr(torch, "mps") and torch.backends.mps.is_available():
+            torch.mps.empty_cache()
 
     def load_model(self, weight_root):
         """

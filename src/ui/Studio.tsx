@@ -18,7 +18,12 @@ interface StudioState {
   needs: Array<{ kind: string; id?: string; name: string; bytes?: number }>;
   preparing: boolean;
   prepareError: string | null;
-  env: { ready: boolean; steps: Array<{ id: string; name: string; state: string; detail?: string; sec?: number }>; gpu: { name: string; memoryMB: number } | null };
+  env: {
+    ready: boolean;
+    steps: Array<{ id: string; name: string; state: string; detail?: string; sec?: number }>;
+    gpu: { name: string; memoryMB: number; backend?: string; unifiedMemory?: boolean } | null;
+    platform?: { id: string; supported: boolean; unsupportedReason?: string };
+  };
   recipe: { id: string; name: string; use: Record<string, unknown> };
   recipes: Array<{ id: string; name: string; note: string }>;
   steps: Array<{ id: string; name: string; optional?: boolean; patch?: boolean; why?: string }>;
@@ -86,7 +91,9 @@ export function StudioPanel({ open, onClose }: { open: boolean; onClose: () => v
                 <div className="sl-studio-need">
                   {s.needs.map((n) => <div key={n.kind + (n.id ?? '')} className="sl-need"><span className={`sl-dot is-${n.kind}`} />{n.name}{n.bytes ? <em>{gb(n.bytes)}</em> : null}</div>)}
                 </div>
-                {s.needs.some((n) => n.kind !== 'voice') ? (
+                {s.env.platform && !s.env.platform.supported ? (
+                  <div className="sl-studio-err">{s.env.platform.unsupportedReason ?? '当前系统架构不支持本机一键安装。'}</div>
+                ) : s.needs.some((n) => n.kind !== 'voice') ? (
                   <button className="sl-btn sl-btn-primary sl-big" disabled={s.preparing} onClick={() => { void post('prepare', {}); setTimeout(load, 500); }}>
                     {s.preparing ? '正在准备……（可以关掉这里，后台继续）' : `一键准备（约 ${gb(needBytes)}，装在插件自己的目录里）`}
                   </button>

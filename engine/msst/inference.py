@@ -5,6 +5,10 @@ import time
 import librosa
 import sys
 import os
+
+if sys.platform == "darwin":
+    os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
+
 import glob
 import torch
 import soundfile as sf
@@ -206,7 +210,8 @@ def proc_folder(dict_args):
     print("Using device: ", device)
 
     model_load_start_time = time.time()
-    torch.backends.cudnn.benchmark = True
+    if str(device).startswith("cuda"):
+        torch.backends.cudnn.benchmark = True
 
     model, config = get_model_from_config(args.model_type, args.config_path)
     if 'model_type' in config.training:

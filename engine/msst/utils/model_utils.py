@@ -2,8 +2,11 @@
 __author__ = 'Roman Solovyev (ZFTurbo): https://github.com/ZFTurbo/'
 
 import argparse
+import contextlib
 import json
 import os
+import subprocess
+import sys
 from datetime import datetime
 import numpy as np
 import torch
@@ -66,6 +69,27 @@ def bigshifts_wrapper(
     return np.mean(results, axis=0)
 
 
+def _mps_chunk_cap() -> int:
+    """Cap MSST inference chunk_size on Apple Silicon to stay inside unified RAM.
+
+    On 8 GB Macs, 20s windows (882000 samples) push PolarFormer activations past
+    8 GB and trigger severe SSD swap thrashing (>80s/chunk). Capping at 8s
+    (352800 samples) keeps steady driver memory ~1.5 GB (~6.3s/chunk, corr >0.9999).
+    """
+    mem_gb = 0.0
+    if sys.platform == "darwin":
+        for sc in ("/usr/sbin/sysctl", "sysctl"):
+            try:
+                raw = subprocess.check_output([sc, "-n", "hw.memsize"], text=True, timeout=2).strip()
+                mem_gb = int(raw) / (1024 ** 3)
+                break
+            except Exception:
+                pass
+    if 0 < mem_gb <= 12:
+        return 352800
+    return 588800
+
+
 def demix(
     config: ConfigDict,
     model: torch.nn.Module,
@@ -104,6 +128,7 @@ def demix(
 
     mix = torch.tensor(mix, dtype=torch.float32)
 
+    device_type = device.type if isinstance(device, torch.device) else str(device).split(":")[0]
     if model_type == 'htdemucs':
         mode = 'demucs'
     else:
@@ -119,6 +144,8 @@ def demix(
             chunk_size = config.inference.chunk_size
         else:
             chunk_size = config.audio.chunk_size
+        if device_type == "mps":
+            chunk_size = min(chunk_size, _mps_chunk_cap())
         num_instruments = len(prefer_target_instrument(config))
         num_overlap = config.inference.num_overlap
 
@@ -132,10 +159,19 @@ def demix(
             mix = nn.functional.pad(mix, (border, border), mode="reflect")
 
     batch_size = config.inference.batch_size
+    if device_type == "mps":
+        # Apple Silicon shares unified memory; batch_size=1 bounds peak Metal
+        # buffers on 8 GB / 16 GB Macs while keeping the GPU well-utilized.
+        batch_size = 1
 
     use_amp = getattr(config.training, 'use_amp', True)
+    amp_ctx = (
+        torch.amp.autocast("cuda", enabled=use_amp)
+        if device_type == "cuda"
+        else contextlib.nullcontext()
+    )
 
-    with torch.cuda.amp.autocast(enabled=use_amp):
+    with amp_ctx:
         with torch.inference_mode():
             # Initialize result and counter tensors
             req_shape = (num_instruments,) + mix.shape
@@ -188,6 +224,10 @@ def demix(
 
                     batch_data.clear()
                     batch_locations.clear()
+                    if device_type == "mps" and hasattr(torch, "mps"):
+                        torch.mps.empty_cache()
+                    if should_print:
+                        print(f"MSST_PROGRESS {min(i, mix.shape[1])}/{mix.shape[1]}", flush=True)
 
                 if progress_bar:
                     progress_bar.update(step)

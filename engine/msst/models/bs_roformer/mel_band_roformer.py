@@ -5,7 +5,7 @@ from torch import nn, einsum, tensor, Tensor
 from torch.nn import Module, ModuleList
 import torch.nn.functional as F
 
-from models.bs_roformer.attend import Attend
+from models.bs_roformer.attend import Attend, mps_safe_pope_attn
 
 from torch.utils.checkpoint import checkpoint
 
@@ -131,10 +131,11 @@ class Attention(Module):
 
         if exists(self.pope_embed):
             assert _HAS_POPE, "PoPE requested but PoPE_pytorch is not installed"
-            out = flash_attn_with_pope(
+            out = mps_safe_pope_attn(
                 q, k, v,
                 pos_emb=self.pope_embed(q.shape[-2]),
-                softmax_scale=self.scale
+                softmax_scale=self.scale,
+                flash_attn_fn=flash_attn_with_pope
             )
         elif exists(self.rotary_embed):
             q = self.rotary_embed.rotate_queries_or_keys(q)
@@ -555,6 +556,7 @@ class MelBandRoformer(Module):
         """
 
         device = raw_audio.device
+        x_is_mps = device.type == "mps"
 
         if raw_audio.ndim == 2:
             raw_audio = rearrange(raw_audio, 'b t -> b 1 t')
@@ -570,10 +572,14 @@ class MelBandRoformer(Module):
 
         raw_audio, batch_audio_channel_packed_shape = pack_one(raw_audio, '* t')
 
-        stft_window = self.stft_window_fn(device=device)
+        stft_window = self.stft_window_fn(device="cpu" if x_is_mps else device)
 
-        stft_repr = torch.stft(raw_audio, **self.stft_kwargs, window=stft_window, return_complex=True)
-        stft_repr = torch.view_as_real(stft_repr)
+        if x_is_mps:
+            stft_repr = torch.stft(raw_audio.cpu(), **self.stft_kwargs, window=stft_window, return_complex=True)
+            stft_repr = torch.view_as_real(stft_repr).to(device)
+        else:
+            stft_repr = torch.stft(raw_audio, **self.stft_kwargs, window=stft_window, return_complex=True)
+            stft_repr = torch.view_as_real(stft_repr)
 
         stft_repr = unpack_one(stft_repr, batch_audio_channel_packed_shape, '* f t c')
 
@@ -660,38 +666,53 @@ class MelBandRoformer(Module):
 
         stft_repr = rearrange(stft_repr, 'b f t c -> b 1 f t c')
 
-        # complex number multiplication
+        # complex number multiplication, scatter_add_, and istft
+        # Keep complex spectral ops on CPU for Apple Silicon MPS.
+        if x_is_mps:
+            stft_repr = torch.view_as_complex(stft_repr.float().cpu())
+            masks = torch.view_as_complex(masks.float().cpu()).type(stft_repr.dtype)
+            scatter_indices = repeat(self.freq_indices.cpu(), 'f -> b n f t', b=batch, n=num_stems, t=stft_repr.shape[-1])
+            stft_repr_expanded_stems = repeat(stft_repr, 'b 1 ... -> b n ...', n=num_stems)
+            masks_summed = torch.zeros_like(stft_repr_expanded_stems).scatter_add_(2, scatter_indices, masks)
+            denom = repeat(self.num_bands_per_freq.cpu(), 'f -> (f r) 1', r=channels)
+            masks_averaged = masks_summed / denom.clamp(min=1e-8)
+            stft_repr = stft_repr * masks_averaged
+            stft_repr = rearrange(stft_repr, 'b n (f s) t -> (b n s) f t', s=self.audio_channels)
+            if self.zero_dc:
+                stft_repr[:, 0] = 0.
+            recon_audio = torch.istft(stft_repr, **self.stft_kwargs, window=stft_window, return_complex=False,
+                                      length=istft_length).to(device)
+        else:
+            stft_repr = torch.view_as_complex(stft_repr)
+            masks = torch.view_as_complex(masks)
 
-        stft_repr = torch.view_as_complex(stft_repr)
-        masks = torch.view_as_complex(masks)
+            masks = masks.type(stft_repr.dtype)
 
-        masks = masks.type(stft_repr.dtype)
+            # need to average the estimated mask for the overlapped frequencies
 
-        # need to average the estimated mask for the overlapped frequencies
+            scatter_indices = repeat(self.freq_indices, 'f -> b n f t', b=batch, n=num_stems, t=stft_repr.shape[-1])
 
-        scatter_indices = repeat(self.freq_indices, 'f -> b n f t', b=batch, n=num_stems, t=stft_repr.shape[-1])
+            stft_repr_expanded_stems = repeat(stft_repr, 'b 1 ... -> b n ...', n=num_stems)
+            masks_summed = torch.zeros_like(stft_repr_expanded_stems).scatter_add_(2, scatter_indices, masks)
 
-        stft_repr_expanded_stems = repeat(stft_repr, 'b 1 ... -> b n ...', n=num_stems)
-        masks_summed = torch.zeros_like(stft_repr_expanded_stems).scatter_add_(2, scatter_indices, masks)
+            denom = repeat(self.num_bands_per_freq, 'f -> (f r) 1', r=channels)
 
-        denom = repeat(self.num_bands_per_freq, 'f -> (f r) 1', r=channels)
+            masks_averaged = masks_summed / denom.clamp(min=1e-8)
 
-        masks_averaged = masks_summed / denom.clamp(min=1e-8)
+            # modulate stft repr with estimated mask
 
-        # modulate stft repr with estimated mask
+            stft_repr = stft_repr * masks_averaged
 
-        stft_repr = stft_repr * masks_averaged
+            # istft
 
-        # istft
+            stft_repr = rearrange(stft_repr, 'b n (f s) t -> (b n s) f t', s=self.audio_channels)
 
-        stft_repr = rearrange(stft_repr, 'b n (f s) t -> (b n s) f t', s=self.audio_channels)
+            if self.zero_dc:
+                # whether to dc filter
+                stft_repr[:, 0] = 0.
 
-        if self.zero_dc:
-            # whether to dc filter
-            stft_repr[:, 0] = 0.
-
-        recon_audio = torch.istft(stft_repr, **self.stft_kwargs, window=stft_window, return_complex=False,
-                                  length=istft_length)
+            recon_audio = torch.istft(stft_repr, **self.stft_kwargs, window=stft_window, return_complex=False,
+                                      length=istft_length)
 
         recon_audio = rearrange(recon_audio, '(b n s) t -> b n s t', b=batch, s=self.audio_channels, n=num_stems)
 

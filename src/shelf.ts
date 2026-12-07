@@ -104,10 +104,10 @@ export class Shelf {
         const target = this.path(id, f.name);
         const st = await stat(target).catch(() => null);
         if (st?.size === f.size) { base += f.size; continue; }
-        const sources = f.sources.map((s) => s.replace('{mirror}', mirror.replace(/\/$/, ''))).filter((s) => !s.startsWith('{') && !(s.startsWith('/') && !mirror));
+        const sources = expandSources(f.sources, mirror);
         let lastErr = '没有能用的下载地址（国内镜像还没配置）';
         let ok = false;
-        for (const url of sources.filter((s) => /^https?:\/\//.test(s))) {
+        for (const url of sources) {
           try {
             await this.fetchFile(url, target, f, (done) => { this.busy.set(id, { done: base + done, total, file: f.name }); this.onChange(); });
             ok = true;
@@ -138,7 +138,14 @@ export class Shelf {
       // 续传：先把已经下的那部分算进 sha256
       await new Promise<void>((resolve, reject) => createReadStream(part).on('data', (c) => hash.update(c)).on('end', resolve).on('error', reject));
     }
-    const res = await fetch(url, { headers: { 'User-Agent': UA, ...(have ? { Range: `bytes=${have}-` } : {}) }, redirect: 'follow', signal: AbortSignal.timeout(30_000) });
+    const ac = new AbortController();
+    const connectTimer = setTimeout(() => ac.abort(new Error('连接超时')), 30_000);
+    let res: Response;
+    try {
+      res = await fetch(url, { headers: { 'User-Agent': UA, ...(have ? { Range: `bytes=${have}-` } : {}) }, redirect: 'follow', signal: ac.signal });
+    } finally {
+      clearTimeout(connectTimer);
+    }
     if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
     if (have && res.status !== 206) {
       // 这个源不支持续传：扔掉已下的，从头下
@@ -153,7 +160,13 @@ export class Shelf {
     try {
       for (;;) {
         // 下载中途卡住 60 秒就算失败（换下一个源或下次续传）
-        const chunk = await Promise.race([reader.read(), new Promise<never>((_, rej) => setTimeout(() => rej(new Error('下载卡住了')), 60_000))]);
+        let stallTimer: NodeJS.Timeout | undefined;
+        const chunk = await Promise.race([
+          reader.read(),
+          new Promise<never>((_, rej) => {
+            stallTimer = setTimeout(() => { ac.abort(new Error('下载卡住了')); rej(new Error('下载卡住了')); }, 60_000);
+          }),
+        ]).finally(() => { if (stallTimer) clearTimeout(stallTimer); });
         if (chunk.done) break;
         hash.update(chunk.value);
         done += chunk.value.length;
@@ -205,6 +218,26 @@ export class Shelf {
     this.onChange();
     return done;
   }
+}
+
+export function expandSources(rawSources: string[], mirror: string): string[] {
+  const cleanMirror = mirror.replace(/\/$/, '');
+  const out: string[] = [];
+  const push = (u: string) => {
+    if (/^https?:\/\//.test(u) && !out.includes(u)) out.push(u);
+  };
+  for (const s of rawSources) {
+    if (s.includes('{mirror}')) {
+      if (cleanMirror) push(s.replace('{mirror}', cleanMirror));
+      continue;
+    }
+    if (s.startsWith('https://huggingface.co/')) {
+      // 国内直连 huggingface.co 常超时，先试 hf-mirror.com（后续有严格大小与 sha256 校验）
+      push(s.replace('https://huggingface.co/', 'https://hf-mirror.com/'));
+    }
+    push(s);
+  }
+  return out;
 }
 
 export function sha256(file: string): Promise<string> {

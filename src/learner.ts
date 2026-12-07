@@ -99,10 +99,18 @@ const LEARN_TIMEOUT_MS = 25 * 60_000;
 const KEEP_FINISHED = 30;
 
 /** prepare.py 的一行 → 总进度和下一步的名字；不认识的行返回 null */
-export function stepProgress(line: { step?: string; state?: string }): { progress: number; label: string } | null {
+export function stepProgress(line: { step?: string; state?: string; ratio?: number }): { progress: number; label: string } | null {
   const at = STEPS.findIndex((s) => s.step === line.step);
   if (at < 0 || !line.state) return null;
   const passed = STEPS.slice(0, at).reduce((sum, s) => sum + s.weight, 0);
+  if (line.state === 'progress' && typeof line.ratio === 'number' && Number.isFinite(line.ratio)) {
+    const r = Math.max(0, Math.min(0.99, line.ratio));
+    const pct = Math.max(1, Math.min(99, Math.round(r * 100)));
+    return {
+      progress: (passed + STEPS[at].weight * r) / TOTAL,
+      label: `${STEPS[at].label}（${pct}%）`,
+    };
+  }
   const finished = line.state === 'done' || line.state === 'cached' || line.state === 'skipped' || line.state === 'report';
   return {
     progress: (passed + (finished ? STEPS[at].weight : STEPS[at].weight * 0.15)) / TOTAL,
@@ -284,11 +292,21 @@ export class Learner {
 
   private runPrepare(job: Job, command: string, args: string[], env: NodeJS.ProcessEnv): Promise<void> {
     return new Promise((resolve, reject) => {
-      const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, env });
+      // POSIX 用独立进程组启动，取消/超时时连同 inference.py 等孙子进程一并杀掉，避免残留吃光内存
+      const useGroup = process.platform !== 'win32';
+      const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, detached: useGroup, env });
       // 低优先级：别抢前台（播放、DSH 本身）
       try { if (child.pid) setPriority(child.pid, constants.priority.PRIORITY_BELOW_NORMAL); } catch { /* 改不了就算了 */ }
-      const timer = setTimeout(() => child.kill(), LEARN_TIMEOUT_MS);
-      this.stopRunning = () => child.kill();
+      const killTree = () => {
+        if (useGroup && child.pid) {
+          try { process.kill(-child.pid, 'SIGTERM'); } catch { /* 已经退出了 */ }
+          setTimeout(() => { try { process.kill(-child.pid!, 'SIGKILL'); } catch { /* 已经退出了 */ } }, 3000).unref?.();
+        } else {
+          child.kill();
+        }
+      };
+      const timer = setTimeout(killTree, LEARN_TIMEOUT_MS);
+      this.stopRunning = killTree;
       let reason = '', tail = '', buffer = '';
       child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
         buffer += chunk;
@@ -296,7 +314,7 @@ export class Learner {
         buffer = lines.pop() ?? '';
         for (const raw of lines) {
           try {
-            const line = JSON.parse(raw) as { step?: string; state?: string; reason?: string };
+            const line = JSON.parse(raw) as { step?: string; state?: string; reason?: string; ratio?: number };
             if (line.state === 'failed') reason = line.reason ?? '';
             const p = stepProgress(line);
             if (p) this.patch(job, p);

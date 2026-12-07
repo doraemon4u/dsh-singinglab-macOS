@@ -33,6 +33,9 @@ import soundfile as sf
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import runtime_device as RD  # noqa: E402
+
+RD.enable_mps_fallback()
 import prepare as P  # noqa: E402  SR、backing_shift、shift_backing、mix_song、mouth_of
 
 SR16 = 16000
@@ -94,12 +97,25 @@ def render(cfg: dict, y16: np.ndarray, plan: np.ndarray, key: int) -> tuple[np.n
     s = np.abs(y16).max() / 0.95
     x = (y16 / s if s > 1 else y16).astype(np.float32)
     index = cfg.get("rvcIndex", "") or ""
+    kwargs = dict(sid=0, audio=x, pitch=int(key), f0_method="rmvpe", file_index=index,
+                  index_rate=float(cfg.get("indexRate", 0.3)) if index else 0, pitch_guidance=vc.use_f0, volume_envelope=0.25,
+                  version=vc.version, protect=float(cfg.get("protect", 0.33)), f0_autotune=False, f0_autotune_strength=1.0,
+                  proposed_pitch=False, proposed_pitch_threshold=155.0)
     _plan["f0"] = plan
     try:
-        out = vc.vc.pipeline(model=vc.hubert_model, net_g=vc.net_g, sid=0, audio=x, pitch=int(key), f0_method="rmvpe", file_index=index,
-                             index_rate=float(cfg.get("indexRate", 0.3)) if index else 0, pitch_guidance=vc.use_f0, volume_envelope=0.25,
-                             version=vc.version, protect=float(cfg.get("protect", 0.33)), f0_autotune=False, f0_autotune_strength=1.0,
-                             proposed_pitch=False, proposed_pitch_threshold=155.0)
+        try:
+            out = vc.vc.pipeline(model=vc.hubert_model, net_g=vc.net_g, **kwargs)
+        except (RuntimeError, NotImplementedError, TypeError) as err:
+            if vc.config.device != "mps" or not RD.is_mps_error(err):
+                raise
+            log(f"[!] MPS 渲染失败（{err}），自动切回 CPU 重试")
+            vc.config.device = "cpu"
+            vc.config.gpu_name = None
+            for m in (vc.hubert_model, vc.net_g):
+                if m is not None:
+                    m.to("cpu")
+            vc.setup_vc_instance()
+            out = vc.vc.pipeline(model=vc.hubert_model, net_g=vc.net_g, **kwargs)
     finally:
         _plan["f0"] = None
     out = np.asarray(out)
@@ -124,9 +140,16 @@ def info(d: Path, cfg_path: str | None = None) -> dict:
         if cfg:
             applio(cfg)
         from rvc.lib.predictors.f0 import RMVPE  # noqa: E402
-        import torch  # noqa: E402
         s = np.quantile(np.abs(y), 0.999)
-        f = RMVPE(device="cuda" if torch.cuda.is_available() else "cpu", sample_rate=SR16, hop_size=HOP).get_f0(y / s if s > 0 else y, filter_radius=0.03)
+        normed = y / s if s > 0 else y
+        dev = RD.torch_device()
+        try:
+            f = RMVPE(device=dev, sample_rate=SR16, hop_size=HOP).get_f0(normed, filter_radius=0.03)
+        except (RuntimeError, NotImplementedError, TypeError) as err:
+            if dev == "mps" and RD.is_mps_error(err):
+                f = RMVPE(device="cpu", sample_rate=SR16, hop_size=HOP).get_f0(normed, filter_radius=0.03)
+            else:
+                raise
         np.save(raw, f)
     return {"frames": int(len(np.load(raw))), "durationSec": round(len(y) / SR16, 3)}
 
@@ -220,6 +243,7 @@ def phrase(d: Path, cfg_path: str, start: float, end: float, f0: np.ndarray, key
     mix[:fade] *= ramp; mix[-fade:] *= ramp[::-1]
     out = d / "phrase.wav"
     sf.write(out, mix, P.SR, subtype="PCM_16")
+    RD.empty_cache()
     return {"file": str(out), "start": round(a, 3), "end": round(a + n / P.SR, 3), "renderSec": round(took, 2)}
 
 
@@ -257,14 +281,15 @@ def save(d: Path, cfg_path: str, f0: np.ndarray, key: int) -> dict:
     song["mouth"] = P.mouth_of(to44(voc, sr))
     song["editedAt"] = int(time.time() * 1000)
     song_file.write_text(json.dumps(song, ensure_ascii=False), encoding="utf-8")
+    RD.empty_cache()
     return {"sec": round(time.time() - t, 1), "editedAt": song["editedAt"]}
 
 
 def handle(msg: dict) -> dict:
     cmd, d = msg["cmd"], Path(msg.get("dir", "."))
     if cmd == "hello":
-        import torch  # noqa: E402
-        return {"device": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu"}
+        info_ = RD.accelerator_info()
+        return {"device": info_["device"] or "cpu", "backend": info_["backend"]}
     if cmd == "info":
         return info(d, msg.get("cfg"))
     if cmd == "spec":

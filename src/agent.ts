@@ -95,7 +95,10 @@ export function apply(ctx: AgentContext): void {
         s.mode === 'manual' ? '学歌：用的是用户自己配的环境（手动模式）。' : s.ready ? '学歌：准备好了，可以学。' : `学歌：还没准备好，缺 ${s.needs.map((n) => `${n.name}${n.bytes ? `（${gb(n.bytes)}）` : ''}`).join('、')}。`,
         s.preparing ? `正在一键准备：${s.env.steps.filter((x) => x.state !== 'pending').map((x) => `${x.name} ${x.state === 'done' ? '✓' : x.state === 'running' ? '进行中' : x.state === 'failed' ? `失败：${x.detail ?? ''}` : ''}`).join('；')}` : '',
         s.prepareError ? `上次准备失败：${s.prepareError}` : '',
-        s.env.gpu ? `显卡：${s.env.gpu.name}，${Math.round(s.env.gpu.memoryMB / 1024)} GB` : '',
+        s.env.platform && !s.env.platform.supported ? `平台限制：${s.env.platform.unsupportedReason ?? '当前平台不支持一键安装'}` : '',
+        s.env.gpu ? (s.env.gpu.backend === 'mps'
+          ? `加速芯片：${s.env.gpu.name}（MPS${s.env.gpu.memoryMB ? `，统一内存 ${Math.round(s.env.gpu.memoryMB / 1024)} GB` : ''}）`
+          : `显卡：${s.env.gpu.name}，${Math.round(s.env.gpu.memoryMB / 1024)} GB`) : '',
         `她的声音：${s.voices.length ? s.voices.map((v) => v.name + (v.id === s.voice ? '（在用）' : '')).join('、') : '还没有（要一个 RVC 模型 .pth，用 singinglab_import_voice 导入）'}`,
         `配方：${s.recipe.name}`,
         `歌库：${songs.length} 首`,

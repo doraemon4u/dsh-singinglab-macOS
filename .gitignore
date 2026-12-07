@@ -1,4 +1,29 @@
+# Node & build output (root /lib/ only — do NOT ignore engine/applio/rvc/lib/)
 node_modules/
-lib/
-*.log
+/lib/
+package-lock.json
+
+# Python caches & local virtualenvs
 __pycache__/
+*.py[cod]
+.venv/
+venv/
+.nvim-python-env
+
+# Local runtime data, uv/Python env, downloaded models, voices & songs
+local-dsh/
+.local-dsh/
+engine/applio/rvc/models/
+*.pth
+*.index
+*.ckpt
+*.safetensors
+*.onnx
+
+# Audio, logs & OS metadata
+*.wav
+*.mp3
+*.flac
+*.m4a
+*.log
+.DS_Store

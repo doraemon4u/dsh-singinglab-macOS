@@ -62,9 +62,9 @@ dsh plugin --profile web add dsh-singinglab
 
 | | |
 |---|---|
-| 🎮 **显卡** | NVIDIA，显存 8 GB 以上比较稳。没有 N 卡也能学，但非常慢 |
-| 💾 **磁盘** | 学歌环境约 5 GB；推荐配方的模型约 6.3 GB，快速配方不到 1 GB |
-| 🖥️ **系统** | Windows 10 / 11 或 Linux |
+| 🎮 **显卡 / 芯片** | NVIDIA（显存 8 GB 以上较稳），或 Apple Silicon（M 系列芯片，MPS 加速；8 GB 统一内存建议优先用「快速」配方或 `anvuew` 拆主唱）。没有独显/M 芯片也能学，但非常慢 |
+| 💾 **磁盘** | 学歌环境约 2 GB（macOS）– 5 GB（CUDA）；推荐配方的模型约 6.3 GB，快速配方不到 1 GB |
+| 🖥️ **系统** | Windows 10 / 11、Linux 或 macOS（Apple Silicon `arm64`） |
 
 <details>
 <summary><b>🤖 给 DSH 的安装步骤（AI 照着做）</b></summary>

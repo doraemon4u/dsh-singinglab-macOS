@@ -56,7 +56,9 @@ export class Studio {
   async needs(): Promise<Need[]> {
     if (this.manual) return [];
     const out: Need[] = [];
-    if (!(await this.setup.ready()).ok) out.push({ kind: 'env', name: '学歌环境（Python + PyTorch，约 5 GB）', bytes: 5e9 });
+    if (!(await this.setup.ready()).ok) {
+      out.push({ kind: 'env', name: this.setup.platform.envNeedName, bytes: this.setup.platform.envBytesEstimate });
+    }
     for (const id of modelsFor(this.recipe().use)) {
       if (!(await this.shelf.installed(id))) out.push({ kind: 'model', id, name: this.shelf.model(id)?.name ?? id, bytes: this.shelf.bytes(id) });
     }
@@ -66,6 +68,9 @@ export class Studio {
 
   /** 给 Learner：一句话说缺什么 */
   async check(): Promise<string | null> {
+    if (!this.manual && !this.setup.platform.supported) {
+      return this.setup.platform.unsupportedReason ?? '当前平台不支持本机一键学歌';
+    }
     const n = await this.needs();
     if (!n.length) return null;
     const first = n[0];
@@ -88,12 +93,9 @@ export class Studio {
     }
   }
 
-  /** 跑学歌程序的环境变量：插件自己的环境要带上 ffmpeg 所在的 bin 目录 */
+  /** 跑学歌程序的环境变量：由平台模块统一注入 PATH 与 macOS MPS 回退等变量 */
   private env(managed: boolean): NodeJS.ProcessEnv {
-    const baseEnv = { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' };
-    if (!managed) return baseEnv;
-    const sep = process.platform === 'win32' ? ';' : ':';
-    return { ...baseEnv, KMP_DUPLICATE_LIB_OK: 'TRUE', HF_HUB_OFFLINE: '1', PATH: `${join(this.setup.root, 'bin')}${sep}${process.env.PATH ?? ''}` };
+    return managed ? this.setup.platform.runtimeEnv(this.setup.root, process.env) : this.setup.platform.manualEnv(process.env);
   }
 
   /** 修音页的常驻进程用什么跑：学这首歌时的配置（配方模式在歌的目录里有 recipe.json；手动模式用设置里的 sing.json） */
@@ -110,6 +112,7 @@ export class Studio {
   async plan(out: string): Promise<Plan> {
     const s = this.settings();
     if (this.manual) return { python: s.python, config: s.config, key: null, remote: s.remote, env: this.env(false), recipe: 'manual' };
+    await this.setup.syncCode();
     const recipe = this.recipe();
     const voice = await this.voices.get(s.voice);
     const { config, key } = await buildConfig(this.catalog, recipe.use, this.shelf, this.setup, voice);
@@ -128,7 +131,16 @@ export class Studio {
       needs: await this.needs(),
       preparing: this.preparing || this.setup.running,
       prepareError: this.prepareError,
-      env: { ready: (await this.setup.ready()).ok, steps: this.setup.steps, gpu: this.setup.gpu },
+      env: {
+        ready: (await this.setup.ready()).ok,
+        steps: this.setup.steps,
+        gpu: this.setup.gpu,
+        platform: {
+          id: this.setup.platform.id,
+          supported: this.setup.platform.supported,
+          ...(this.setup.platform.unsupportedReason ? { unsupportedReason: this.setup.platform.unsupportedReason } : {}),
+        },
+      },
       recipe,
       recipes: this.catalog.recipes,
       steps: this.catalog.steps,

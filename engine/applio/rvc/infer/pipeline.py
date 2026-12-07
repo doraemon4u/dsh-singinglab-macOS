@@ -585,4 +585,6 @@ class Pipeline:
         del sid
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
+        elif hasattr(torch, "mps") and torch.backends.mps.is_available():
+            torch.mps.empty_cache()
         return audio_opt

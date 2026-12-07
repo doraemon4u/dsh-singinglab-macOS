@@ -23,7 +23,7 @@ PyYAML==6.0.3
 tqdm==4.68.4
 requests==2.34.2
 psutil==7.2.2
-nvidia-ml-py==13.615.71
+nvidia-ml-py==13.615.71; sys_platform != 'darwin'
 onnxruntime==1.22.1
 click==8.1.8
 faster-whisper==1.2.1

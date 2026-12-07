@@ -1,13 +1,13 @@
 /**
  * 一键装学歌环境（插件自己管的独立环境，不碰用户电脑上别的 Python）：
- *   显卡  nvidia-smi 看有没有 N 卡、显存、驱动版本（驱动太老就装 cu126 的 torch）
- *   uv    从清华 PyPI 取 uv 的安装包，解出 uv 可执行文件
- *   Python  uv 装 Python 3.11（npmmirror 的 python-build-standalone 镜像）
+ *   硬件  检查可用加速硬件（Win/Linux 查 nvidia-smi；macOS Apple Silicon 查芯片与统一内存）
+ *   uv    从清华 PyPI 取对应平台 wheel，解出 uv 可执行文件
+ *   Python  uv 装 Python 3.11（优先 npmmirror 镜像，失败自动回退官方源）
  *   环境  uv venv
- *   torch  PyTorch 官方 CUDA 源（国内实测能连），不行再试阿里云镜像
- *   依赖  engine/requirements.txt，清华 PyPI
+ *   torch  按平台与硬件装 PyTorch（macOS arm64 走标准 PyPI MPS 版；Win/Linux 走 CUDA/CPU 源）
+ *   依赖  engine/requirements.txt，清华 PyPI（失败自动回退官方 PyPI）
  *   引擎  把插件里的 engine/（Applio、MSST 的推理代码）拷到 <数据目录>/engine/code
- *   自检  导入一遍、看 CUDA 能不能用
+ *   自检  导入一遍核心推理包、验证 CUDA / MPS 可用性
  * 每一步都记状态（页面和她都能看），失败了说哪一步、为什么，可以从失败那步重试。
  */
 
@@ -16,47 +16,57 @@ import { existsSync } from 'node:fs';
 import { chmod, copyFile, cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { inflateRawSync } from 'node:zlib';
+import { PY_MIRROR, TSINGHUA_PYPI, resolveHostPlatform, type Accelerator, type CheckInfo, type HostPlatform } from './platform';
 
 export type StepState = 'pending' | 'running' | 'done' | 'failed' | 'skipped';
 export interface SetupStep { id: string; name: string; state: StepState; detail?: string; sec?: number }
 
-const TSINGHUA = 'https://pypi.tuna.tsinghua.edu.cn/simple';
-const PY_MIRROR = 'https://registry.npmmirror.com/-/binary/python-build-standalone';
-const TORCH = '2.11.0';
-
-export interface Gpu { name: string; memoryMB: number; driver: string }
+export type Gpu = Accelerator;
 
 export class Setup {
-  steps: SetupStep[] = [
-    { id: 'gpu', name: '看看显卡', state: 'pending' },
-    { id: 'uv', name: '安装工具 uv', state: 'pending' },
-    { id: 'python', name: '安装 Python 3.11', state: 'pending' },
-    { id: 'venv', name: '建学歌专用环境', state: 'pending' },
-    { id: 'torch', name: '安装 PyTorch（约 3 GB）', state: 'pending' },
-    { id: 'deps', name: '安装其余依赖', state: 'pending' },
-    { id: 'code', name: '放好学歌引擎', state: 'pending' },
-    { id: 'check', name: '自检', state: 'pending' },
-  ];
+  readonly platform: HostPlatform;
+  steps: SetupStep[];
   running = false;
   gpu: Gpu | null = null;
 
-  constructor(readonly root: string, private readonly engineSrc: string, private readonly onChange: () => void) {}
-
-  get python(): string {
-    return process.platform === 'win32' ? join(this.root, 'venv', 'Scripts', 'python.exe') : join(this.root, 'venv', 'bin', 'python');
+  constructor(
+    readonly root: string,
+    private readonly engineSrc: string,
+    private readonly onChange: () => void,
+    platform?: HostPlatform,
+  ) {
+    this.platform = platform ?? resolveHostPlatform({ exec: run });
+    this.steps = [
+      { id: 'gpu', name: this.platform.hardwareStepName, state: 'pending' },
+      { id: 'uv', name: '安装工具 uv', state: 'pending' },
+      { id: 'python', name: '安装 Python 3.11', state: 'pending' },
+      { id: 'venv', name: '建学歌专用环境', state: 'pending' },
+      { id: 'torch', name: this.platform.torchStepName, state: 'pending' },
+      { id: 'deps', name: '安装其余依赖', state: 'pending' },
+      { id: 'code', name: '放好学歌引擎', state: 'pending' },
+      { id: 'check', name: '自检', state: 'pending' },
+    ];
   }
+
+  get python(): string { return this.platform.pythonPath(this.root); }
   get codeDir(): string { return join(this.root, 'code'); }
-  private get uv(): string { return join(this.root, process.platform === 'win32' ? 'uv.exe' : 'uv'); }
+  private get uv(): string { return this.platform.uvPath(this.root); }
   private get readyFile(): string { return join(this.root, 'ready.json'); }
 
-  /** 装好了没有（自检通过过一次，且 Python 还在） */
-  async ready(): Promise<{ ok: boolean; info?: any }> {
+  /** 装好了没有（自检通过过一次，且 Python 和引擎代码还在） */
+  async ready(): Promise<{ ok: boolean; info?: CheckInfo & { at?: number } }> {
     try {
       const info = JSON.parse(await readFile(this.readyFile, 'utf8'));
       return { ok: existsSync(this.python) && existsSync(join(this.codeDir, 'applio')), info };
     } catch {
       return { ok: false };
     }
+  }
+
+  /** 将插件最新 engine/ 推理代码增量同步到数据目录（保留已安放的 rvc/models 权重） */
+  async syncCode(): Promise<void> {
+    if (!existsSync(this.codeDir)) return;
+    await cp(this.engineSrc, this.codeDir, { recursive: true, force: true });
   }
 
   private mark(id: string, state: StepState, detail?: string, sec?: number) {
@@ -76,40 +86,64 @@ export class Setup {
     try {
       await mkdir(this.root, { recursive: true });
       await this.step('gpu', async () => {
-        this.gpu = await detectGpu();
-        return this.gpu ? `${this.gpu.name}，显存 ${Math.round(this.gpu.memoryMB / 1024)} GB，驱动 ${this.gpu.driver}` : '没找到 N 卡：能学，但会非常慢（只用 CPU）';
+        if (!this.platform.supported) throw new Error(this.platform.unsupportedReason ?? '当前系统架构不支持本机一键安装');
+        this.gpu = await this.platform.detectAccelerator();
+        return this.platform.describeAccelerator(this.gpu);
       });
       await this.step('uv', () => this.installUv());
       const env = this.env();
-      await this.step('python', async () => { await run(this.uv, ['python', 'install', '3.11'], env); return 'Python 3.11'; });
+      await this.step('python', async () => {
+        try {
+          await run(this.uv, ['python', 'install', '3.11'], env);
+        } catch {
+          // 镜像偶尔缺少新版本或 macOS 构建时，自动回退官方源
+          const fallbackEnv = { ...env };
+          delete fallbackEnv.UV_PYTHON_INSTALL_MIRROR;
+          await run(this.uv, ['python', 'install', '3.11'], fallbackEnv);
+        }
+        return 'Python 3.11';
+      });
       await this.step('venv', async () => {
         if (existsSync(this.python)) return '已经有了';
         await run(this.uv, ['venv', join(this.root, 'venv'), '--python', '3.11'], env);
         return '';
       });
       await this.step('torch', async () => {
-        const flavor = !this.gpu ? 'cpu' : Number(this.gpu.driver.split('.')[0]) >= 570 ? 'cu128' : 'cu126';
-        // 已经装了对的那种就跳过；装错了（比如以前没认出显卡、装成了 CPU 版）就换掉
+        const spec = this.platform.torchSpec(this.gpu);
         const have = await run(this.python, ['-c', 'import torch; print(torch.__version__)'], env).then((o) => o.trim(), () => '');
-        if (have.startsWith(TORCH) && have.includes(`+${flavor}`)) return `PyTorch ${have}（已经有了）`;
-        const pkgs = [`torch==${TORCH}`, `torchaudio==${TORCH}`];
-        const base = ['pip', 'install', '--python', this.python, ...pkgs, ...(have ? ['--reinstall-package', 'torch', '--reinstall-package', 'torchaudio'] : [])];
-        try {
-          await run(this.uv, [...base, '--index-url', `https://download.pytorch.org/whl/${flavor}`], env);
-        } catch {
-          await run(this.uv, [...base, '--index-url', TSINGHUA, '--find-links', `https://mirrors.aliyun.com/pytorch-wheels/${flavor}/`], env);
+        if (spec.matchesInstalled(have)) return `${spec.label}（已经有了）`;
+        const pkgs = [`torch==${spec.version}`, `torchaudio==${spec.version}`];
+        const base = [
+          'pip', 'install', '--python', this.python, ...pkgs,
+          ...(have ? ['--reinstall-package', 'torch', '--reinstall-package', 'torchaudio'] : []),
+        ];
+        let lastErr: unknown;
+        for (const indexArgs of spec.indexCandidates) {
+          try {
+            await run(this.uv, [...base, ...indexArgs], env);
+            lastErr = null;
+            break;
+          } catch (err) {
+            lastErr = err;
+          }
         }
-        return `PyTorch ${TORCH}（${flavor}）`;
+        if (lastErr) throw lastErr;
+        return spec.label;
       });
       await this.step('deps', async () => {
-        await run(this.uv, ['pip', 'install', '--python', this.python, '-r', join(this.engineSrc, 'requirements.txt'), '--index-url', TSINGHUA], env);
+        const req = join(this.engineSrc, 'requirements.txt');
+        try {
+          await run(this.uv, ['pip', 'install', '--python', this.python, '-r', req, '--index-url', TSINGHUA_PYPI], env);
+        } catch {
+          await run(this.uv, ['pip', 'install', '--python', this.python, '-r', req], env);
+        }
         // ffmpeg：用 imageio-ffmpeg 包里自带的那个，放到 engine/bin 下叫 ffmpeg，学歌时加进 PATH
         const ff = (await run(this.python, ['-c', 'import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())'], env)).trim().split(/\r?\n/).pop()!.trim();
         await mkdir(join(this.root, 'bin'), { recursive: true });
-        const ffTo = join(this.root, 'bin', process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg');
+        const ffTo = this.platform.ffmpegPath(this.root);
         await copyFile(ff, ffTo);
-        if (process.platform !== 'win32') await chmod(ffTo, 0o755);
-        // 下载缓存和环境一样大（约 5 GB），装完就清掉
+        if (!this.platform.isWindows) await chmod(ffTo, 0o755);
+        // 下载缓存很大，装完就清掉
         await run(this.uv, ['cache', 'clean'], env).catch(() => '');
         return '';
       });
@@ -119,10 +153,11 @@ export class Setup {
         return '';
       });
       await this.step('check', async () => {
-        const out = await run(this.python, ['-c', CHECK], env);
-        const info = JSON.parse(out.trim().split('\n').pop()!);
+        const checkEnv = this.platform.runtimeEnv(this.root, env);
+        const out = await run(this.python, ['-c', CHECK], checkEnv);
+        const info = JSON.parse(out.trim().split('\n').pop()!) as CheckInfo;
         await writeFile(this.readyFile, JSON.stringify({ ...info, at: Date.now() }, null, 2));
-        return info.cuda ? `能用显卡：${info.device}` : '只能用 CPU（会很慢）';
+        return this.platform.describeCheck(info);
       });
     } finally {
       this.running = false;
@@ -157,43 +192,43 @@ export class Setup {
   /** uv 的安装包（wheel）就是个 zip，里面有 uv 可执行文件 */
   private async installUv(): Promise<string> {
     if (existsSync(this.uv)) return '已经有了';
-    const tag = process.platform === 'win32' ? 'win_amd64' : process.arch === 'arm64' ? 'manylinux_2_17_aarch64' : 'manylinux_2_17_x86_64';
-    const index = await (await fetch(`${TSINGHUA}/uv/`, { signal: AbortSignal.timeout(30_000) })).text();
-    const links = [...index.matchAll(/href="([^"]+\/(uv-([\d.]+)-py3-none-[^"#]*?\.whl))(#[^"]*)?"/g)].filter((m) => m[2].includes(tag));
-    const last = links.at(-1);
-    if (!last) throw new Error(`清华源上找不到 uv 的安装包（${tag}）`);
-    const url = new URL(last[1], `${TSINGHUA}/uv/`).href;
+    const baseUrl = `${TSINGHUA_PYPI}/uv/`;
+    const index = await (await fetch(baseUrl, { signal: AbortSignal.timeout(30_000) })).text();
+    const { url, version } = this.platform.selectUvWheel(index, baseUrl);
     const zip = Buffer.from(await (await fetch(url, { signal: AbortSignal.timeout(180_000) })).arrayBuffer());
-    const want = process.platform === 'win32' ? /\/scripts\/uv\.exe$/ : /\/scripts\/uv$/;
-    const bin = unzipOne(zip, (name) => want.test(name));
+    const bin = unzipOne(zip, (name) => this.platform.uvBinaryPattern().test(name));
     if (!bin) throw new Error('uv 安装包里没找到 uv');
     await writeFile(this.uv, bin, { mode: 0o755 });
-    return `uv ${last[3]}`;
+    return `uv ${version}`;
   }
 }
 
 const CHECK = `
-import json, torch, librosa, faiss, faster_whisper, einops, rotary_embedding_torch, PoPE_pytorch, ml_collections, transformers
-ok = torch.cuda.is_available()
-print(json.dumps({"torch": torch.__version__, "cuda": ok, "device": torch.cuda.get_device_name(0) if ok else None}))
+import json, platform, subprocess, torch, torchaudio, librosa, soundfile, faiss, faster_whisper, einops, rotary_embedding_torch, PoPE_pytorch, ml_collections, transformers, pedalboard, av
+cuda_ok = torch.cuda.is_available()
+mps_ok = False
+if not cuda_ok and hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+    try:
+        _ = torch.zeros(1, device="mps").item()
+        mps_ok = True
+    except Exception:
+        mps_ok = False
+if cuda_ok:
+    backend, device = "cuda", torch.cuda.get_device_name(0)
+elif mps_ok:
+    brand = None
+    for sc in ("/usr/sbin/sysctl", "sysctl"):
+        try:
+            brand = subprocess.check_output([sc, "-n", "machdep.cpu.brand_string"], text=True, timeout=3).strip()
+            if brand:
+                break
+        except Exception:
+            pass
+    backend, device = "mps", f"{brand or platform.machine() or 'Apple Silicon'} (MPS)"
+else:
+    backend, device = "cpu", None
+print(json.dumps({"torch": torch.__version__, "backend": backend, "cuda": cuda_ok, "mps": mps_ok, "device": device}))
 `;
-
-/** nvidia-smi 不一定在 PATH 里：WSL 在 /usr/lib/wsl/lib，Windows 在 System32 */
-const NVIDIA_SMI = ['nvidia-smi', '/usr/lib/wsl/lib/nvidia-smi', 'C:\\Windows\\System32\\nvidia-smi.exe', 'C:\\Program Files\\NVIDIA Corporation\\NVSMI\\nvidia-smi.exe'];
-
-async function detectGpu(): Promise<Gpu | null> {
-  for (const smi of NVIDIA_SMI) {
-    try {
-      const out = await run(smi, ['--query-gpu=name,memory.total,driver_version', '--format=csv,noheader,nounits'], process.env);
-      const rows = out.trim().split(/\r?\n/).map((l) => l.split(',').map((x) => x.trim()));
-      // 设了 CUDA_VISIBLE_DEVICES 就看它指的那一块
-      const pick = Number(process.env.CUDA_VISIBLE_DEVICES?.split(',')[0]);
-      const [name, mem, driver] = rows[Number.isInteger(pick) && rows[pick] ? pick : 0];
-      if (name) return { name, memoryMB: Number(mem) || 0, driver };
-    } catch { /* 换下一个位置 */ }
-  }
-  return null;
-}
 
 /** 跑一个命令，成功返回输出；失败带上最后几行 */
 export function run(cmd: string, args: string[], env: NodeJS.ProcessEnv): Promise<string> {
