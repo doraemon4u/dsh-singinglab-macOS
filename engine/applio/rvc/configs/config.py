@@ -1,4 +1,5 @@
 import os
+import subprocess
 import sys
 
 if sys.platform == "darwin":
@@ -6,6 +7,37 @@ if sys.platform == "darwin":
 import torch
 import json
 from copy import copy
+
+
+def _mac_memory_gb() -> float:
+    if sys.platform != "darwin":
+        return 0.0
+    for sc in ("/usr/sbin/sysctl", "sysctl"):
+        try:
+            raw = subprocess.check_output(
+                [sc, "-n", "hw.memsize"], text=True, timeout=2
+            ).strip()
+            return int(raw) / (1024**3)
+        except Exception:
+            pass
+    return 0.0
+
+
+def mps_window_config(mem_gb: float = None):
+    """Return (x_pad, x_query, x_center, x_max) scaled by Apple Silicon unified RAM.
+
+    - <= 12 GB Macs (e.g. 8 GB M1/M2): small 10-14s windows keep 48 kHz HiFi-GAN
+      Metal buffers around ~2 GB instead of >5 GB swap thrashing.
+    - 12..32 GB Macs (16/24 GB): stock Applio MPS windows (30-32s).
+    - >= 32 GB Macs (Pro/Max/Ultra): full CUDA-equivalent windows (38-41s).
+    """
+    if mem_gb is None:
+        mem_gb = _mac_memory_gb()
+    if 0 < mem_gb <= 12:
+        return (1, 2, 10, 12)
+    if mem_gb >= 32:
+        return (1, 6, 38, 41)
+    return (1, 5, 30, 32)
 
 version_config_paths = [
     os.path.join("48000.json"),
@@ -60,8 +92,9 @@ class Config:
         # Configuration for 6GB GPU memory
         x_pad, x_query, x_center, x_max = (1, 6, 38, 41)
         if self.device == "mps":
-            # Metal shares system memory; bound long-file feature activations.
-            x_pad, x_query, x_center, x_max = (1, 5, 30, 32)
+            # Scale segment length by unified RAM: small windows on <=12 GB Macs
+            # avoid Metal swap cliffs; >=32 GB Macs keep the full (1, 6, 38, 41) window.
+            x_pad, x_query, x_center, x_max = mps_window_config()
         if self.gpu_mem is not None and self.gpu_mem <= 4:
             # Configuration for 5GB GPU memory
             x_pad, x_query, x_center, x_max = (1, 5, 30, 32)

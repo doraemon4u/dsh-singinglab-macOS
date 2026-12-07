@@ -88,22 +88,17 @@ def run(cmd: list, cwd: str | None = None, env: dict | None = None, on_line=None
     return buf
 
 
-_MSST_PROG = re.compile(r"MSST_PROGRESS\s+(\d+)/(\d+)")
+_STEP_PROG = re.compile(r"(?:MSST|RVC)_PROGRESS\s+(\d+)/(\d+)")
 
 
-def msst(cfg: dict, model: dict, source: Path, out: Path, step_name: str | None = None) -> Path:
-    """跑一个 MSST 分离模型：入目录只放 source，返回出目录。支持逐块吐出进度。"""
-    inbox = out.with_name(out.name + "_in")
-    shutil.rmtree(inbox, ignore_errors=True); shutil.rmtree(out, ignore_errors=True)
-    inbox.mkdir(parents=True); out.mkdir(parents=True)
-    shutil.copy(source, inbox / "a.wav")
+def _make_progress_cb(step_name: str | None):
     last_pct = -1
 
     def on_line(line: str) -> None:
         nonlocal last_pct
         if not step_name:
             return
-        m = _MSST_PROG.search(line)
+        m = _STEP_PROG.search(line)
         if not m:
             return
         done_n, total_n = int(m.group(1)), max(1, int(m.group(2)))
@@ -113,8 +108,18 @@ def msst(cfg: dict, model: dict, source: Path, out: Path, step_name: str | None 
             last_pct = pct
             emit(step=step_name, state="progress", ratio=round(ratio, 3))
 
+    return on_line
+
+
+def msst(cfg: dict, model: dict, source: Path, out: Path, step_name: str | None = None) -> Path:
+    """跑一个 MSST 分离模型：入目录只放 source，返回出目录。支持逐块吐出进度。"""
+    inbox = out.with_name(out.name + "_in")
+    shutil.rmtree(inbox, ignore_errors=True); shutil.rmtree(out, ignore_errors=True)
+    inbox.mkdir(parents=True); out.mkdir(parents=True)
+    shutil.copy(source, inbox / "a.wav")
+
     run([cfg["msstPython"], "inference.py", "--model_type", model["type"], "--config_path", model["config"], "--start_check_point", model["checkpoint"],
-         "--input_folder", str(inbox), "--store_dir", str(out), "--disable_detailed_pbar"], cwd=cfg["msstDir"], on_line=on_line)
+         "--input_folder", str(inbox), "--store_dir", str(out), "--disable_detailed_pbar"], cwd=cfg["msstDir"], on_line=_make_progress_cb(step_name))
     return out
 
 
@@ -191,7 +196,7 @@ def shift_backing(path: Path, key: int) -> None:
 def rvc(cfg: dict, source: Path, out: Path, key: int, plan: Path | None) -> None:
     run([cfg["rvcPython"], str(Path(__file__).with_name("rvc_convert.py")), "--applio", cfg["applioDir"], "--model", cfg["rvcModel"], "--index", cfg.get("rvcIndex", ""),
          "--input", str(source), "--output", str(out), "--key", str(key), "--index-rate", str(cfg.get("indexRate", 0.3)), "--protect", str(cfg.get("protect", 0.33)),
-         *(["--f0-npy", str(plan)] if plan else [])])
+         *(["--f0-npy", str(plan)] if plan else [])], on_line=_make_progress_cb("rvc"))
 
 
 def rescue_lead(vocals: Path, lead: Path, back: Path) -> dict:

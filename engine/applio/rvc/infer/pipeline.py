@@ -505,7 +505,8 @@ class Pipeline:
             pitchf = torch.tensor(
                 pitchf, dtype=torch.float32, device=self.device
             ).unsqueeze(0)
-        for t in opt_ts:
+        total_chunks = len(opt_ts) + 1
+        for chunk_idx, t in enumerate(opt_ts, 1):
             t = t // self.window * self.window
             if pitch_guidance:
                 audio_opt.append(
@@ -540,6 +541,9 @@ class Pipeline:
                     )[self.t_pad_tgt : -self.t_pad_tgt]
                 )
             s = t
+            if str(self.device).startswith("mps") and hasattr(torch, "mps"):
+                torch.mps.empty_cache()
+            print(f"RVC_PROGRESS {chunk_idx}/{total_chunks}", flush=True)
         if pitch_guidance:
             audio_opt.append(
                 self.voice_conversion(
@@ -572,6 +576,7 @@ class Pipeline:
                     protect,
                 )[self.t_pad_tgt : -self.t_pad_tgt]
             )
+        print(f"RVC_PROGRESS {total_chunks}/{total_chunks}", flush=True)
         audio_opt = np.concatenate(audio_opt)
         if volume_envelope != 1:
             audio_opt = AudioProcessor.change_rms(

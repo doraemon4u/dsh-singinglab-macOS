@@ -202,12 +202,12 @@ def test_msst_demix_wrapper_on_mps() -> None:
 
 
 def test_applio_config_and_hifigan_nsf_on_mps() -> None:
-    from rvc.configs.config import inference_config
+    from rvc.configs.config import inference_config, mps_window_config
     from rvc.lib.algorithm.synthesizers import Synthesizer
 
     cfg = inference_config()
     assert cfg.device == "mps", f"expected mps, got {cfg.device}"
-    assert (cfg.x_pad, cfg.x_query, cfg.x_center, cfg.x_max) == (1, 5, 30, 32)
+    assert (cfg.x_pad, cfg.x_query, cfg.x_center, cfg.x_max) == mps_window_config()
 
     # 验证 Applio Synthesizer (HiFi-GAN NSF) 在 MPS 上正常推理
     net = Synthesizer(
@@ -268,6 +268,7 @@ def test_pedalboard_and_ffmpeg() -> None:
 
 def test_mps_inference_limits() -> None:
     from utils.model_utils import _mps_inference_limits
+    from rvc.configs.config import mps_window_config
 
     assert _mps_inference_limits(8.0) == (352800, 2)
     assert _mps_inference_limits(12.0) == (352800, 2)
@@ -276,7 +277,15 @@ def test_mps_inference_limits() -> None:
     assert _mps_inference_limits(32.0) == (None, None)
     assert _mps_inference_limits(128.0) == (None, None)
     assert _mps_inference_limits(0.0) == (588800, None)
-    print("[check] _mps_inference_limits tiers: OK")
+
+    assert mps_window_config(8.0) == (1, 2, 10, 12)
+    assert mps_window_config(12.0) == (1, 2, 10, 12)
+    assert mps_window_config(16.0) == (1, 5, 30, 32)
+    assert mps_window_config(24.0) == (1, 5, 30, 32)
+    assert mps_window_config(32.0) == (1, 6, 38, 41)
+    assert mps_window_config(128.0) == (1, 6, 38, 41)
+    assert mps_window_config(0.0) == (1, 5, 30, 32)
+    print("[check] _mps_inference_limits & mps_window_config tiers: OK")
 
 
 def main() -> None:
